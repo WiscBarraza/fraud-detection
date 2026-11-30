@@ -27,29 +27,51 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
     return model_frame
 
 
+RISK_LABEL_ORDER = ["high", "medium", "low"]
+
+
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    """Summarize transactions, fraud and fraud losses by risk label.
+
+    Always returns one row per risk label (high, medium, low), even when a
+    label has no transactions, so an empty "high" bucket is visible.
+    """
+    # Count each charged-back transaction once, even if the feed repeats it.
+    unique_chargebacks = chargebacks.drop_duplicates("transaction_id")[
+        ["transaction_id", "loss_amount_usd"]
+    ]
+
+    known_fraud = scored.merge(unique_chargebacks, on="transaction_id", how="left")
+    known_fraud["is_chargeback"] = known_fraud["loss_amount_usd"].notna().astype(int)
+    known_fraud["fraud_loss_usd"] = known_fraud["loss_amount_usd"].fillna(0)
+
     summary = (
-        scored.groupby("risk_label", as_index=False)
+        known_fraud.groupby("risk_label")
         .agg(
             transactions=("transaction_id", "count"),
             total_amount_usd=("amount_usd", "sum"),
             avg_amount_usd=("amount_usd", "mean"),
+            chargebacks=("is_chargeback", "sum"),
+            fraud_loss_usd=("fraud_loss_usd", "sum"),
         )
-        .sort_values("risk_label")
+        .reindex(RISK_LABEL_ORDER)
     )
 
-    known_fraud = scored.merge(chargebacks[["transaction_id"]], on="transaction_id", how="left", indicator=True)
-    known_fraud["is_chargeback"] = (known_fraud["_merge"] == "both").astype(int)
+    # Empty labels: counts and dollars are 0; an average of nothing stays blank.
+    count_columns = ["transactions", "total_amount_usd", "chargebacks", "fraud_loss_usd"]
+    summary[count_columns] = summary[count_columns].fillna(0)
+    summary[["transactions", "chargebacks"]] = summary[["transactions", "chargebacks"]].astype(int)
 
-    fraud_by_label = (
-        known_fraud.groupby("risk_label", as_index=False)
-        .agg(
-            chargebacks=("is_chargeback", "sum")
-        )
+    # Legitimate transactions in the high/medium buckets are false positives.
+    summary["legit_transactions"] = summary["transactions"] - summary["chargebacks"]
+    summary["chargeback_rate"] = summary["chargebacks"] / summary["transactions"].replace(0, float("nan"))
+
+    total_fraud = summary["chargebacks"].sum()
+    summary["share_of_fraud"] = (
+        summary["chargebacks"] / total_fraud if total_fraud > 0 else 0.0
     )
 
-    summary = summary.merge(fraud_by_label, on="risk_label", how="left")
-    summary["chargeback_rate"] = summary["chargebacks"] / summary["transactions"]
+    summary = summary.reset_index().rename(columns={"index": "risk_label"})
     return summary
 
 
